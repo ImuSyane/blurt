@@ -1,0 +1,230 @@
+# Blurt for iPhone as an .ipa, built on a GitHub-hosted macOS runner.
+#
+# The iOS toolchain (Xcode, the iOS SDK, codesign) exists only on macOS, so
+# this is the way to compile App/BlurtiOS from a Windows or Linux machine:
+# GitHub's macos-26 runner has the Xcode the repo's own CI builds with
+# (check.yml's ios-build job), and the same recipe applies — xcodegen
+# generates the project, the packages resolve, xcodebuild archives.
+#
+# Dispatch it by hand: Actions → "iOS IPA" → Run workflow. It has to be on
+# the default branch first; until then GitHub neither lists nor runs it.
+#
+# What comes out is UNSIGNED: the app with the keyboard in PlugIns/ and
+# KeyboardKit and LicenseKit in Frameworks/, as Xcode archives it, with no
+# signature and no provisioning profile. iOS installs nothing unsigned, so
+# sign it afterwards:
+#
+#   * Sideloadly (Windows or Mac) or AltStore, with an Apple ID, or `zsign`
+#     with a certificate and profile of your own. A free Apple ID signs for
+#     7 days, 3 apps at a time, and cannot provision the App Group the app
+#     and the keyboard talk through: the app runs and dictates on its own
+#     screens, the keyboard types, but nothing dictates from the keyboard.
+#     A paid Apple Developer team can (README → Testing on a phone).
+#   * Sign in with AssemblyAI needs AssemblyAI's own bundle id (the redirect
+#     is registered to it), so a re-signed build pastes an API key instead.
+#
+# Optional: bundle_id_prefix rewrites the ids in project.yml and the App Group
+# in BlurtShared.swift to your own (README → Build: AssemblyAI's ids register
+# under AssemblyAI's team only). Leave it empty for Sideloadly, which rewrites
+# the ids itself as it signs.
+
+name: iOS IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: Debug keeps the launch flags and the developer-mode log (README → Testing on a phone); Release is what a user would get.
+        type: choice
+        options: [Release, Debug]
+        default: Release
+      bundle_id_prefix:
+        description: Optional reverse-DNS id to replace com.assemblyai.blurt.iphone (all bundle ids, and the App Group as group.<id>). Empty keeps the repo's.
+        type: string
+        default: ""
+
+# Minimal token scope: this workflow only checks out the repo and builds it.
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  ipa:
+    runs-on: macos-26
+    # xcodegen, the KeyboardKit clone (~3 min), the binary downloads, then the
+    # archive: ~15 minutes on the runners check.yml's ios-build job uses. 45
+    # leaves room for a slow one.
+    timeout-minutes: 45
+
+    env:
+      CONFIGURATION: ${{ inputs.configuration }}
+      BUNDLE_ID_PREFIX: ${{ inputs.bundle_id_prefix }}
+
+    steps:
+      - name: Checkout blurt
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: blurt
+          persist-credentials: false
+
+      - name: Show the toolchain
+        run: |
+          xcodebuild -version
+          swift --version 2>&1 | head -1
+          xcodebuild -showsdks 2>/dev/null | grep -E '^[[:space:]]*iphoneos' || true
+
+      - name: Install XcodeGen and xcbeautify
+        # The two formulas check.yml's ios-build job installs, for the same
+        # reason: it is all this build needs, where `brew bundle` would pull
+        # every linter in the Brewfile.
+        run: brew install xcodegen xcbeautify
+
+      - name: Rewrite the ids (optional)
+        if: env.BUNDLE_ID_PREFIX != ''
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "$BUNDLE_ID_PREFIX" | grep -Eq '^[A-Za-z0-9]+(\.[A-Za-z0-9-]+)+$'; then
+            echo "::error::bundle_id_prefix must be a reverse-DNS id such as com.example.blurt (letters, digits, hyphens, dots)"
+            exit 1
+          fi
+          cd "$GITHUB_WORKSPACE/blurt"
+          # project.yml: every bundle id and both entitlements' App Group
+          # (group.com.assemblyai.blurt.iphone → group.<prefix>). The Darwin
+          # notification names and the log subsystem in BlurtShared.swift stay:
+          # they are the app's and the keyboard's private names, not its id.
+          sed -i '' "s/com\.assemblyai\.blurt\.iphone/$BUNDLE_ID_PREFIX/g" \
+            App/BlurtiOS/project.yml
+          sed -i '' "s/group\.com\.assemblyai\.blurt\.iphone/group.$BUNDLE_ID_PREFIX/" \
+            App/BlurtiOS/BlurtiOSCore/BlurtShared.swift
+          git diff --stat
+          echo "--- ids now in project.yml ---"
+          grep -nE 'PRODUCT_BUNDLE_IDENTIFIER|group\.' App/BlurtiOS/project.yml
+
+      - name: Generate the project and resolve its packages
+        # scripts/ios-lib.sh is the repo's own: ios_generate_project writes
+        # BlurtiOS.xcodeproj from project.yml (nothing generated is committed)
+        # and ios_resolve_packages clones KeyboardKit and LicenseKit and
+        # downloads their binaries, three attempts at a transient fetch, and
+        # prints the pins it resolved. REPO_ROOT and BLURT_DERIVED_DATA are
+        # what it reads.
+        run: |
+          set -euo pipefail
+          export REPO_ROOT="$GITHUB_WORKSPACE/blurt"
+          export BLURT_DERIVED_DATA="$RUNNER_TEMP/BlurtiOS"
+          # shellcheck source=scripts/ios-lib.sh
+          source "$REPO_ROOT/scripts/ios-lib.sh"
+          ios_generate_project
+          ios_resolve_packages "$BLURT_DERIVED_DATA"
+
+      - name: Archive for the phone, unsigned
+        # generic/platform=iOS is a device build (arm64, no simulator runtime
+        # needed). Signing off, as check.yml builds the Mac app: no identity,
+        # no team, so nothing here needs a certificate. The raw log is kept
+        # for the failure upload; xcbeautify --quiet shows only warnings and
+        # errors, which with warnings-as-errors are the failures.
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/BlurtiOS.xcarchive"
+          NSUnbufferedIO=YES xcodebuild archive \
+            -project "$GITHUB_WORKSPACE/blurt/App/BlurtiOS/BlurtiOS.xcodeproj" \
+            -scheme BlurtiOS \
+            -configuration "$CONFIGURATION" \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/BlurtiOS" \
+            -archivePath "$archive" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= \
+            DEVELOPMENT_TEAM= \
+            2>&1 | tee "$RUNNER_TEMP/archive.log" | xcbeautify --is-ci --quiet
+          test -d "$archive/Products/Applications/BlurtiOS.app"
+
+      - name: Package the .ipa
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/BlurtiOS.xcarchive"
+          app="$archive/Products/Applications/BlurtiOS.app"
+          short="${GITHUB_SHA::7}"
+          ipa="$GITHUB_WORKSPACE/BlurtiOS-$CONFIGURATION-unsigned-$short.ipa"
+          # What Xcode's exportArchive does for an unsigned export: the .app
+          # under Payload/, zipped. ditto keeps symlinks and strips resource
+          # forks and extended attributes (--norsrc), so the bundle is what
+          # the device expects; the keyboard rides along in PlugIns/.
+          staging="$RUNNER_TEMP/ipa"
+          rm -rf "$staging" && mkdir -p "$staging/Payload"
+          ditto "$app" "$staging/Payload/BlurtiOS.app"
+          (cd "$staging" && ditto -c -k --norsrc --keepParent Payload "$ipa")
+          echo "ipa=$ipa" >> "$GITHUB_ENV"
+          # The dSYMs the Release configuration emits (Debug builds dwarf
+          # only): what symbolicates a crash log from this build.
+          dsyms="$GITHUB_WORKSPACE/BlurtiOS-$CONFIGURATION-dSYMs-$short.zip"
+          if [ -d "$archive/dSYMs" ]; then
+            (cd "$archive" && ditto -c -k --norsrc --keepParent dSYMs "$dsyms")
+          fi
+          ls -lh "$GITHUB_WORKSPACE"/*.ipa "$GITHUB_WORKSPACE"/*.zip 2>/dev/null || true
+
+      - name: Check what was built
+        # What no simulator run can show about a device bundle: the keyboard is
+        # embedded, KeyboardKit lives once (in the app's Frameworks/ — a
+        # second copy inside the .appex is the ITMS-90206 rejection), and the
+        # whole thing is unsigned.
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/BlurtiOS.xcarchive/Products/Applications/BlurtiOS.app"
+          keyboard="$app/PlugIns/BlurtKeyboard.appex"
+          test -d "$keyboard" || { echo "::error::no keyboard in PlugIns/"; exit 1; }
+          test -d "$app/Frameworks/KeyboardKit.framework" || { echo "::error::KeyboardKit.framework not embedded in the app"; exit 1; }
+          test -d "$app/Frameworks/LicenseKit.framework" || { echo "::error::LicenseKit.framework not embedded in the app"; exit 1; }
+          test ! -e "$keyboard/Frameworks" || { echo "::error::the keyboard carries its own Frameworks/ (ITMS-90206)"; exit 1; }
+          echo "app bundle id:      $(plutil -extract CFBundleIdentifier raw "$app/Info.plist")"
+          echo "app version:        $(plutil -extract CFBundleShortVersionString raw "$app/Info.plist") ($(plutil -extract CFBundleVersion raw "$app/Info.plist"))"
+          echo "keyboard bundle id: $(plutil -extract CFBundleIdentifier raw "$keyboard/Info.plist")"
+          echo "deployment target:  $(plutil -extract MinimumOSVersion raw "$app/Info.plist")"
+          echo "architectures:      $(lipo -archs "$app/BlurtiOS")"
+          echo "embedded profiles:  $(find "$app" -name embedded.mobileprovision | wc -l | tr -d ' ') (0 = unsigned, as intended)"
+          codesign -dv "$app" 2>&1 || echo "(unsigned, as intended)"
+          echo "--- in the .ipa ---"
+          unzip -l "$ipa" | grep -E 'Payload/BlurtiOS\.app/(BlurtiOS|Info\.plist|PlugIns/BlurtKeyboard\.appex/(BlurtKeyboard|Info\.plist)|Frameworks/[^/]+\.framework/)$' || true
+          echo "ipa size: $(du -h "$ipa" | cut -f1)"
+          echo "sha256:   $(shasum -a 256 "$ipa" | cut -d' ' -f1)"
+
+      - name: Summary
+        if: success()
+        run: |
+          {
+            echo "## Blurt iOS — unsigned IPA"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Configuration | \`$CONFIGURATION\` |"
+            echo "| Commit | \`$(git -C "$GITHUB_WORKSPACE/blurt" rev-parse --short HEAD)\` |"
+            echo "| File | \`$(basename "$ipa")\` |"
+            echo "| Size | $(du -h "$ipa" | cut -f1) |"
+            echo "| SHA-256 | \`$(shasum -a 256 "$ipa" | cut -d' ' -f1)\` |"
+            echo
+            echo "Download it from this run's artifacts, then sign it (Sideloadly, AltStore, \`zsign\`) before a phone will install it."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the .ipa
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: BlurtiOS-${{ inputs.configuration }}-unsigned-ipa
+          path: |
+            ${{ github.workspace }}/BlurtiOS-*-unsigned-*.ipa
+            ${{ github.workspace }}/BlurtiOS-*-dSYMs-*.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload the log on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archive-log
+          path: ${{ runner.temp }}/archive.log
+          if-no-files-found: ignore
+          retention-days: 7
